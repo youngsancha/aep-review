@@ -29,12 +29,17 @@ Read `README.md` for the architecture. These are the rules that have cost someth
   run `translate_transcripts --ids` on the same ids. See `scripts/audit_punctuation.py`.
 - **Order of the daily loop is a data invariant.** Sentence boundaries run before translation, or the
   day's translations lose their keys. See the header of `scripts/daily_local_loop.sh`.
-- **The local LLM must run with batch size 1.** Larger batches make exaone merge lines and renumber:
-  valid JSON, natural Korean, every sentence paired with its neighbour's translation.
+- **A step that hits its LLM budget exits 75.** Never save a half-done episode as done: `resegment_llm`
+  leaves it unsaved and never starts one the run budget cannot finish. The daily loop logs 75 as budget, not failure.
 
 ## Automation limits
 
-- Automated paths use ollama only, never Claude quota. `ingest/llm_policy.py` enforces it.
+- Automated paths use the free subscription seats in `ingest/cloud_llm.py` (agy Claude, then SuperGrok, then
+  agy Gemini, all through the `gemini-ask` / `grok-ask` sign-ins, never a paid key), with daily per-seat caps and
+  per-step `AEP_LLM_RUN_CAP`. Spend so far: `.venv/bin/python -m ingest.cloud_llm`.
+- Local ollama is retired (2026-11-26: its 6.5 GB llama-server caused RAM pressure). `llm_policy` refuses
+  `AEP_LLM_BACKEND=ollama`. Claude Code's own quota (`claude -p`) stays behind the double opt-in
+  (`AEP_ALLOW_CLAUDE_QUOTA=1`) and automation never sets it. `ingest/llm_policy.py` enforces both.
 - Commit freely, push rarely. Every push to `main` spends one of about 100 Vercel deployments a day
   shared across the whole account. Use `scripts/release.py --no-push` in a loop.
 - Supabase free tier: a Storage overage answers 402 to everything, service key included, and cannot
