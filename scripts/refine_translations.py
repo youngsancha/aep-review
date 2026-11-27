@@ -37,6 +37,7 @@ from scripts.translate_transcripts import (
     trkey,
 )
 import scripts.translate_transcripts as tt
+from ingest.llm_policy import LLMBudgetExhausted
 
 log = logging.getLogger("refine_translations")
 
@@ -116,6 +117,8 @@ def refine_episode(ep_id: int, *, dry: bool = False) -> tuple[int, int, int]:
         try:
             res = _call_llm(build_review_prompt(items, ctx))
             tt._consec_fails = 0
+        except LLMBudgetExhausted:
+            raise
         except Exception:
             tt._consec_fails += 1
             log.exception("ep %s 배치 %d 실패 → 건너뜀 (연속 %d)", ep_id, bstart, tt._consec_fails)
@@ -192,6 +195,9 @@ def main() -> None:
     for n, ep_id in enumerate(todo, 1):
         try:
             r, f, s = refine_episode(ep_id, dry=args.dry)
+        except LLMBudgetExhausted as e:
+            log.warning("free LLM budget reached: %s (진행 %d/%d편)", e, n - 1, len(todo))
+            sys.exit(75)
         except ClaudeUnavailable as e:
             log.error("중단: %s", e)
             log.error("진행: %d/%d편, 수정 %d문장", n - 1, len(todo), tot_f)

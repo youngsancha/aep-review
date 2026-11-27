@@ -1,4 +1,5 @@
 """문장 경계 LLM 재점검 — 규칙 분절이 어색하게 끊은 자막을 로컬 LLM(과금 0)으로 다시 나눈다.
+(2026-11-26: ollama retired; runs on the free cloud seats in ingest/cloud_llm.py under daily caps.)
 
 왜 필요한가 (2026-09-02, 사용자 신고 "문장 끊어짐이 어색하고 싱크가 안 맞는다"):
   자막·번역 키·쉐도잉 반복 단위는 전부 resegment() 가 만든 '문장'이다. 그 규칙은 구두점이 없을 때
@@ -8,7 +9,7 @@
   타임스탬프 자체는 정확했다(중앙값 -0.01s) — 어긋난 것은 경계다. 그러니 고칠 것도 경계다.
 
   규칙으로는 못 푼다: 구두점이 빠진 자막에서 "여기가 문장 끝인가"는 뜻을 읽어야 안다. 그건 LLM 의
-  일이고, 이 프로젝트에는 과금·한도 0 인 로컬 백엔드(ingest.ollama_client)가 이미 있다.
+  일이다. Backend: free subscription seats (ingest/cloud_llm.py), never a paid key.
 
 어떻게 (⛔ 두 가지 함정을 설계로 피한다):
   ① LLM 에게 **경계만** 맡기고 단어는 원본을 쓴다. 출력 문장을 원본 단어열에 정렬(difflib)해서
@@ -19,39 +20,42 @@
      읽는 모든 소비자가 같은 문장을 보게 되고, 앱에는 추가 다운로드도 계산도 없다.
 
   번역 키(trkey)는 종결 구두점을 떼므로 경계가 안 바뀐 문장의 `_ko.json` 은 그대로 맞는다. 경계가
-  바뀐 문장만 키가 새로 생기고, translate_transcripts(ollama) 가 빈 키를 채운다(멱등).
+  바뀐 문장만 키가 새로 생기고, translate_transcripts 가 빈 키를 채운다(멱등).
 
-    AEP_LLM_BACKEND=ollama python -m scripts.resegment_llm --newest 10          # 쇼별 최신 10편
+    AEP_LLM_RUN_CAP=40 python -m scripts.resegment_llm --newest 10              # 쇼별 최신 10편
     python -m scripts.resegment_llm --ids 1026,682 --dry                        # 저장 없이 통계만
     python -m scripts.resegment_llm --ids 1026 --show-diff                      # 바뀐 경계 실물 출력
 
-⛔ 이 스크립트는 ollama 전용이다. 문장 경계 판단은 청크당 한 번씩 수백 번 부르는 작업이라 한도가
-   있는 백엔드(claude -p)로 돌리면 2026-07-27 처럼 한도를 태우고 조용히 실패한다.
+⛔ Never claude-cli: boundary checks are one call per chunk, and on the Claude Code quota they burned the
+   limit and failed silently on 2026-07-27. The free seats are capped per day instead; when the cap is
+   reached mid-episode the episode is left unsaved (exit 75) and picked up again on the next run.
 """
 from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import logging
-import os
 import re
 import sys
 import time
 from datetime import datetime, timezone
 
 from ingest import store
-from ingest.ollama_client import call_ollama, configured, model_name
+from ingest import cloud_llm
+from ingest.llm_policy import LLMBudgetExhausted, call_text, resolve
 from ingest.shows import show_slugs
 from scripts.audit_ko_coverage import newest_ids
 from scripts.translate_transcripts import _ENDS, _ends_sent, resegment, trkey
+from scripts.translate_transcripts import _json_object as _json_obj
 
 log = logging.getLogger("resegment_llm")
 
 # 청크: 규칙 분절 문장을 모아 이 어절 수를 넘고 '구두점으로 끝난' 문장에서 자른다. 상한을 넘으면
-# 구두점이 없어도 자른다(모델 컨텍스트 보호). 실측 exaone3.5:7.8b — 150어절 안쪽이 정렬 성공률이 높다.
-CHUNK_WORDS = 120
-CHUNK_HARD = 200
+# 구두점이 없어도 자른다(모델 컨텍스트 보호). 120/200 was sized for local exaone3.5:7.8b (150 words was
+# its alignment ceiling). Cloud seats hold far more, and every call now counts against a daily cap, so
+# chunks are 3x larger: ~9 calls per episode instead of ~27.
+CHUNK_WORDS = 360
+CHUNK_HARD = 600
 # 정렬 채택 기준: 원본 단어와 모델 출력 단어의 일치 비율. 그 아래면 모델이 말을 바꿨다 — 청크 폐기.
 ALIGN_MIN_RATIO = 0.95
 # 모델이 내놓은 문장이 이보다 길면 UI 상한(번역카드와 겹침) 때문에 규칙 분절로 다시 나눈다.
@@ -204,15 +208,16 @@ def split_long(sent: list[dict]) -> list[list[dict]]:
     text = re.sub(r"\s+", " ", "".join(w["word"] for w in sent)).strip()
     pieces = None
     try:
-        raw = call_ollama(build_split_prompt(text, len(sent)), timeout_sec=120, max_output_tokens=2048,
-                          schema=SPLIT_SCHEMA)
-        segs = [s for s in ((json.loads(raw) or {}).get("segments") or []) if isinstance(s, str)]
+        raw = call_text(build_split_prompt(text, len(sent)), timeout_sec=120, schema=SPLIT_SCHEMA)
+        segs = [s for s in ((_json_obj(raw) or {}).get("segments") or []) if isinstance(s, str)]
         ends = align(sent, segs) if len(segs) >= 2 else None
         if ends and len(ends) >= 2:
             pieces, i = [], 0
             for e in ends:
                 pieces.append(sent[i:e])
                 i = e
+    except LLMBudgetExhausted:
+        pass                    # deterministic balanced_split below; the chunk calls decide the stop
     except Exception as e:                                  # noqa: BLE001
         log.debug("split_long LLM 실패: %s", str(e)[:100])
     if not pieces:
@@ -350,15 +355,28 @@ def resegment_episode(ep_id: int, *, dry: bool, show_diff: bool, force: bool) ->
     chunks = make_chunks(before)
     result: list[tuple[list[dict], bool]] = []
     stats = {"id": ep_id, "chunks": len(chunks), "llm_ok": 0, "llm_fail": 0, "before": len(before)}
+    # Budget pre-check, so a run never spends calls on an episode it cannot finish (it would be left
+    # unsaved and the same calls spent again tomorrow). Too big for any single run: skip it for good.
+    cap, left = cloud_llm.run_cap(), cloud_llm.run_calls_left()
+    if cap is not None and len(chunks) > cap:
+        log.warning("ep %s needs %d chunk calls > AEP_LLM_RUN_CAP %d — skipped (raise the cap to do it)",
+                    ep_id, len(chunks), cap)
+        return {"id": ep_id, "skipped": True}
+    if left is not None and len(chunks) > left:
+        raise LLMBudgetExhausted(f"ep {ep_id} needs {len(chunks)} calls, {left} left in this run")
     t0 = time.time()
     for ci, chunk in enumerate(chunks):
         cw = [w for s in chunk for w in s]
         text = re.sub(r"\s+", " ", "".join(w["word"] for w in cw)).strip()
         ends = None
         try:
-            raw = call_ollama(build_prompt(text), timeout_sec=180, max_output_tokens=4096, schema=SCHEMA)
-            sents = (json.loads(raw) or {}).get("sentences") or []
+            raw = call_text(build_prompt(text), timeout_sec=180, schema=SCHEMA)
+            sents = (_json_obj(raw) or {}).get("sentences") or []
             ends = align(cw, [s for s in sents if isinstance(s, str)])
+        except LLMBudgetExhausted:
+            # ⛔ Do not fall back to rule sentences and save: the "resegmented" stamp would mark a
+            # half-LLM episode done and it would never be retried. Leave it untouched for tomorrow.
+            raise
         except Exception as e:                          # noqa: BLE001 — 청크 단위로 되돌린다
             log.warning("ep %s chunk %d/%d LLM 실패: %s", ep_id, ci + 1, len(chunks), str(e)[:120])
         if ends is None:
@@ -386,7 +404,7 @@ def resegment_episode(ep_id: int, *, dry: bool, show_diff: bool, force: bool) ->
                 print("   " + line)
     if not dry:
         tr["segments"] = new_segs
-        tr["resegmented"] = {"by": f"ollama {model_name()}", "tag": TAG,
+        tr["resegmented"] = {"by": "cloud", "tag": TAG,
                              "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                              "chunks": stats["chunks"], "llm_ok": stats["llm_ok"]}
         store.upload_transcript(ep_id, tr)
@@ -415,10 +433,10 @@ def main() -> None:
                         "일일 루프(scripts/daily_local_loop.sh)가 하루치를 자르는 데 쓴다")
     a = p.parse_args()
 
-    if (os.environ.get("AEP_LLM_BACKEND") or "") != "ollama":
-        raise SystemExit("AEP_LLM_BACKEND=ollama 로만 돈다(모듈 상단 주석 — 한도 있는 백엔드로 수백 번 부르지 않는다)")
-    if not configured():
-        raise SystemExit(f"ollama 모델 {model_name()} 이 준비되지 않았다 — ollama serve / ollama pull 확인")
+    # ⛔ Never claude-cli here: hundreds of chunk calls would burn the Claude Code week (07-27).
+    if resolve() != "cloud":
+        raise SystemExit("resegment_llm runs on the free cloud seats only (AEP_LLM_BACKEND=cloud)")
+    log.info("backend: %s", cloud_llm.describe())
 
     ids: list[int] = []
     if a.ids:
@@ -436,7 +454,11 @@ def main() -> None:
 
     tot = {"eps": 0, "chunks": 0, "llm_ok": 0, "before": 0, "after": 0, "keys_new": 0, "back": 0, "long": 0}
     for i, ep in enumerate(ids, 1):
-        st = resegment_episode(ep, dry=a.dry, show_diff=a.show_diff, force=a.force)
+        try:
+            st = resegment_episode(ep, dry=a.dry, show_diff=a.show_diff, force=a.force)
+        except LLMBudgetExhausted as e:
+            log.warning("free LLM budget reached at ep %s (left unsaved, retried next run): %s", ep, e)
+            raise SystemExit(75)
         if not st or st.get("skipped"):
             continue
         tot["eps"] += 1

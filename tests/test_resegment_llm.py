@@ -84,10 +84,13 @@ def test_to_segment_adds_period_and_preserves_trkey():
 
 
 def test_make_chunks_prefers_punctuated_boundaries():
-    sents = [_w("x " * 50 + "end.") for _ in range(6)]        # 51 words each, all punctuated
+    from scripts.resegment_llm import CHUNK_HARD, CHUNK_WORDS
+    sents = [_w("x " * 50 + "end.") for _ in range(20)]       # 51 words each, all punctuated
     chunks = make_chunks(sents)
-    assert all(sum(len(s) for s in c) <= 200 for c in chunks)
-    assert sum(len(c) for c in chunks) == 6
+    assert all(sum(len(s) for s in c) <= CHUNK_HARD for c in chunks)
+    assert sum(len(c) for c in chunks) == 20
+    # cut at the first punctuated sentence past CHUNK_WORDS, not at the hard cap
+    assert all(sum(len(s) for s in c) < CHUNK_WORDS + 51 for c in chunks)
 
 
 def test_rule_sentences_partition_all_words():

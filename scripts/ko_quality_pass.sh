@@ -10,7 +10,9 @@
 # 사용자가 겪은 '직역'의 대부분은 번역 품질이 아니라 번역의 부재였다. A 한 번이 43%의 줄을
 # 그 경로에서 꺼낸다 — 호출당 효용이 B 보다 압도적으로 크다.
 #
-# ⚠ 백엔드는 로컬 ollama 뿐이다(Vertex 삭제, 2026-10-23) — 기본값 AEP_LLM_BACKEND=ollama.
+# ⚠ Backend: the free cloud seats (ingest/cloud_llm.py, daily caps), default AEP_LLM_BACKEND=cloud.
+#   Local ollama was retired 2026-11-26 (6.5 GB llama-server, RAM pressure); Vertex on 2026-10-23.
+#   A shard that hits its AEP_LLM_RUN_CAP or the seat caps exits 75; this script passes 75 up.
 #   2026-09-10 까지 이 잡은 claude CLI 를 썼다. 여기 'API 비용 0'이라고 적혀 있었고 청구서
 #   기준으로는 사실이지만, 대신 Claude 주간 구독 쿼터를 쓴다 — 실측: 09-10 하루 2,269 회
 #   호출이 그 주 쿼터의 53.7% 를 먹었다. `claude -p` 는 매 호출이 새 프로세스 = 새 프롬프트
@@ -41,9 +43,9 @@ CCSECRET="${CCSECRET:-$HOME/.local/bin/ccsecret}"
 PROJECT="aep-review"
 PER_SHOW="${1:-50}"
 SHARDS="${2:-4}"
-# MODEL 은 claude CLI 경로(수동 A/B)에서만 쓰인다(--model). ollama 모델은 AEP_OLLAMA_MODEL.
+# MODEL 은 claude CLI 경로(수동 A/B)에서만 쓰인다(--model). The cloud seats pick their own models.
 MODEL="${MODEL:-sonnet}"
-BACKEND="${AEP_LLM_BACKEND:-ollama}"; export AEP_LLM_BACKEND="$BACKEND"
+BACKEND="${AEP_LLM_BACKEND:-cloud}"; export AEP_LLM_BACKEND="$BACKEND"
 STATE="$HOME/Library/Application Support/aep-review"
 LOG="$HOME/Library/Logs/aep-ko-quality.log"
 LOCK="$STATE/ko-quality.lock"
@@ -67,7 +69,7 @@ trap cleanup EXIT INT TERM
 
 [ -x "$PY" ] || { say "missing venv at $PY"; exit 1; }
 if [ "$BACKEND" = "claude-cli" ]; then
-  # ⛔ 자동 경로는 ollama 만(Roy 2026-09-14). 수동 A/B 만 이중 opt-in 으로.
+  # ⛔ 자동 경로는 Claude Code 쿼터를 안 쓴다(Roy 2026-09-14). 수동 A/B 만 이중 opt-in 으로.
   [ "${AEP_ALLOW_CLAUDE_QUOTA:-}" = "1" ] || { say "claude-cli refused — AEP_ALLOW_CLAUDE_QUOTA=1 도 함께 줘야 한다(ingest/llm_policy.py)"; exit 1; }
   command -v claude >/dev/null || { say "claude CLI not on PATH"; exit 1; }
 fi
@@ -81,13 +83,13 @@ done
 [ -n "${SUPABASE_SERVICE_KEY:-}" ] || { say "SUPABASE_SERVICE_KEY 없음 — 중단"; exit 1; }
 
 cd "$ROOT" || exit 1
-# 백엔드 프리플라이트. 없으면 샤드마다 12연속 실패(MAX_CONSECUTIVE_FAILS)를 쌓고 rc=2 로 끝나
-# LaunchAgent 가 이를 '쿼터로 멈춤'으로 오해해 계속 다시 깨운다 — 설정 오류가 재시도 루프가 된다.
-# gemini/vertex 값은 삭제된 백엔드 — llm_policy.resolve() 가 ollama 로 읽는다. 여기서도 같게.
-case "$BACKEND" in gemini|vertex|auto) say "AEP_LLM_BACKEND=$BACKEND 는 삭제된 백엔드(Vertex) — ollama 로 처리"; BACKEND=ollama; export AEP_LLM_BACKEND=ollama;; esac
-if [ "$BACKEND" = "ollama" ]; then
-  "$PY" -c 'import sys; from ingest.ollama_client import configured as o; sys.exit(0 if o() else 1)' \
-    || { say "ollama 데몬/모델 없음 — 중단"; exit 1; }
+# 백엔드 프리플라이트. 없으면 샤드마다 12연속 실패(MAX_CONSECUTIVE_FAILS)를 쌓고 rc=2 로 끝난다.
+case "$BACKEND" in
+  cloud|claude-cli) ;;
+  *) say "AEP_LLM_BACKEND=$BACKEND is retired or unknown (ollama/gemini/vertex) — use cloud; 중단"; exit 1 ;;
+esac
+if [ "$BACKEND" = "cloud" ] && ! command -v gemini-ask >/dev/null && ! command -v grok-ask >/dev/null; then
+  say "no worker CLI (gemini-ask / grok-ask) on PATH — 중단"; exit 1
 fi
 say "백엔드: $BACKEND"
 

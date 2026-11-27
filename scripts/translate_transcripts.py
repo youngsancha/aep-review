@@ -29,6 +29,7 @@ import subprocess
 import sys
 
 from ingest import store
+from ingest.llm_policy import LLMBudgetExhausted
 from ingest.extract_vocab import _result_text
 from ingest.translation_guard import sane_translation
 
@@ -46,8 +47,7 @@ OLLAMA_BATCH = 1
 def batch_size() -> int:
     if os.environ.get("AEP_TRANSLATE_BATCH"):
         return max(1, int(os.environ["AEP_TRANSLATE_BATCH"]))
-    backend = (os.environ.get("AEP_LLM_BACKEND") or "").strip().lower()
-    return OLLAMA_BATCH if backend == "ollama" else BATCH
+    return BATCH   # cloud seats hold 32 lines; OLLAMA_BATCH is history (ollama retired 2026-11-26)
 MIN_BATCH = 4       # 정렬 실패 시 반씩 줄이는 하한 — 이 아래면 '문맥째 번역'이 아니게 된다
 CHECKPOINT_EVERY = 16   # 이 문장 수마다 _ko.json 업로드(배치=1 에서 매번 올리는 낭비 방지)
 CTX_BEFORE = 2      # 배치 앞에 붙여 줄 '맥락용' 직전 문장 수(번역 대상 아님)
@@ -213,7 +213,7 @@ def _call_claude(prompt: str, timeout_sec: int = 300) -> dict:
     from ingest import llm_policy
     if not llm_policy.claude_allowed():   # ⛔ 이중 opt-in(AEP_ALLOW_CLAUDE_QUOTA=1) 없이는 절대
         raise ClaudeUnavailable(
-            "claude -p refused: automated paths use ollama only "
+            "claude -p refused: automated paths use the free cloud seats only "
             "(set BOTH AEP_LLM_BACKEND=claude-cli and AEP_ALLOW_CLAUDE_QUOTA=1 by hand for an A/B)")
     # 모델을 지정하지 않으면 CLI 기본값(=세션 모델, 보통 opus)을 상속한다. 번역은 추론이 아니라
     # 변환 작업이라 상위 모델이 꼭 필요하지 않다 → --model 로 낮춰 쿼터를 아낀다(_MODEL).
@@ -236,13 +236,16 @@ def _call_claude(prompt: str, timeout_sec: int = 300) -> dict:
 
 def _call_llm(prompt: str, timeout_sec: int = 300, n_lines: int = 0) -> dict:
     """백엔드 중립 진입점 — ingest.extract_vocab.call_llm 과 같은 규약, 정책은 ingest/llm_policy.py.
-    ollama 전용. claude-cli 는 이중 opt-in 일 때만."""
+    Free cloud seats (ingest/cloud_llm.py). claude-cli 는 이중 opt-in 일 때만."""
     from ingest import llm_policy
     if llm_policy.resolve() == "claude-cli":
         return _call_claude(prompt, timeout_sec=timeout_sec)
     # 한 배치가 32문장이라 출력이 길다 — 잘리면 그 배치가 통째로 버려진다.
-    return _json_object(llm_policy.call_text(prompt, timeout_sec=timeout_sec, max_output_tokens=16384,
-                                             schema=batch_schema(n_lines) if n_lines else None))
+    # No schema: batch_schema() was a grammar for ollama's sampler. Appended to a cloud prompt as text
+    # it names the anchor "a" while build_prompt() asks for "src" (xcheck, 2026-11-26), and that clash
+    # can only hurt alignment. The prompt already specifies the shape; align_batch() checks it.
+    del n_lines
+    return _json_object(llm_policy.call_text(prompt, timeout_sec=timeout_sec))
 
 
 def _json_object(text: str) -> dict:
@@ -533,6 +536,8 @@ def _call_batch(lines: list[str], ctx: str, ep_id: int, bstart: int) -> tuple[li
     try:
         res = _call_llm(build_prompt(lines, ctx), n_lines=len(lines))
         _consec_fails = 0
+    except LLMBudgetExhausted:
+        raise                       # no seat left today: stop the run, never count it as one bad batch
     except Exception:
         _consec_fails += 1
         log.exception("ep %s 배치 %d 호출 실패 (연속 %d)", ep_id, bstart, _consec_fails)
@@ -600,7 +605,7 @@ def translate_episode(ep_id: int, *, dry: bool = False) -> tuple[int, int]:
         lines = [sentences[k] for k in idxs]
         try:
             kos = _translate_lines(lines, ctx, ep_id, bstart)
-        except ClaudeUnavailable:
+        except (ClaudeUnavailable, LLMBudgetExhausted):
             raise
         except Exception:
             log.exception("ep %s 배치 %d 실패 → 건너뜀", ep_id, bstart)
@@ -689,6 +694,12 @@ def main() -> None:
     for n, ep_id in enumerate(ids, 1):
         try:
             sent, added = translate_episode(ep_id)
+        except LLMBudgetExhausted as e:
+            # Expected on most days: the daily caps are the throttle. Checkpoints are saved, so the
+            # next run resumes. 75 (EX_TEMPFAIL) tells the daily loop "budget", not "broken".
+            log.warning("free LLM budget reached: %s", e)
+            log.warning("진행 상황: 에피소드 %d/%d 처리, 신규번역 %d문장", done_eps, len(ids), tot_added)
+            sys.exit(75)
         except ClaudeUnavailable as e:
             # 조용히 '완주'하지 않는다 — 남은 회차를 실패로 태우는 대신 여기서 멈추고,
             # 어디까지 했는지와 왜 멈췄는지를 분명히 남긴다.

@@ -143,7 +143,8 @@ def call_claude(prompt: str, timeout_sec: int = 300) -> dict[str, Any]:
 def call_llm(prompt: str, timeout_sec: int = 300) -> dict[str, Any]:
     """백엔드 중립 진입점 — 정책은 ingest/llm_policy.py 하나가 정한다.
 
-      (미설정)/"auto"/"ollama" → 로컬 LLM. 과금 0 · Claude 한도 0. ("gemini"/"vertex" 는 삭제됨 → ollama)
+      (unset)/"auto"/"cloud"    → free subscription seats (ingest/cloud_llm.py), daily caps. No paid key.
+      "ollama"/"gemini"/"vertex" → retired: ValueError.
       "claude-cli"              → AEP_ALLOW_CLAUDE_QUOTA=1 이 함께 있을 때만(수동 A/B 전용).
       그 외                     → ValueError (오타가 엉뚱한 벤더로 새지 않게).
     """
@@ -229,7 +230,11 @@ def extract_pending(limit: int | None = None, show: str | None = None) -> int:
             break
         try:
             n = extract_for_episode(row["id"], row.get("title"), show)   # rows 는 이미 이 show 로 필터됨
-        except Exception:
+        except Exception as e:
+            from ingest.llm_policy import LLMBudgetExhausted
+            if isinstance(e, LLMBudgetExhausted):
+                raise                   # no seat left today: stop, do not burn the rest of the list
+
             log.exception("extract_vocab failed ep=%s", row["id"])
             continue
         log.info("extracted ep=%s vocab=%d", row["id"], n)
@@ -248,5 +253,10 @@ if __name__ == "__main__":
         n = extract_for_episode(args.episode)
         log.info("episode=%d vocab=%d", args.episode, n)
     else:
-        n = extract_pending(limit=args.limit)
+        from ingest.llm_policy import LLMBudgetExhausted
+        try:
+            n = extract_pending(limit=args.limit)
+        except LLMBudgetExhausted as e:
+            log.warning("free LLM budget reached: %s", e)
+            raise SystemExit(75)
         log.info("processed=%d episodes", n)
