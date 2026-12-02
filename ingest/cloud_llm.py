@@ -7,7 +7,7 @@ pools Roy already pays for, through the headless worker CLIs in ~/.local/bin:
   seat         CLI                                   pool billed                       measured 11-26
   agy-claude   gemini-ask -m claude-sonnet-5-5-high  Google AI Pro, agy "Claude and GPT"  5 s / call
   grok         grok-ask                              SuperGrok subscription session       402 when the week is spent
-  agy-gemini   gemini-ask -m gemini-3.8-flash-high   Google AI Pro, agy "Gemini Models"   82 s / call
+  agy-gemini   gemini-ask -m gemini-4-hydrogen-medium Google AI Pro, agy "Gemini Models"   8 s / call (12-01)
 
 Neither wrapper takes an API key: agy runs on the Google AI Pro sign-in, grok on ~/.grok/auth.json
 (oidc). Claude Code's own quota (`claude -p`) is NOT a seat here: it stays behind the double opt-in in
@@ -50,13 +50,14 @@ class _SeatQuota(RuntimeError):
 
 
 # Order = preference. agy-claude is fast and its pool sat at 0% on 11-26; grok is the second lineage;
-# agy-gemini is the slow last resort (thinking-heavy, ~80 s even for two lines).
+# 2026-12-01: gemini-3.8-flash-high was dropped from agy; gemini-4-hydrogen-medium answers in ~8 s.
+# The daily loop pins AEP_LLM_SEATS to the Gemini seat first (Roy: Google AI Pro free credits only).
 SEATS: dict[str, dict] = {
     "agy-claude": {"cmd": ["gemini-ask", "-j", "-m", "claude-sonnet-5-5-high"], "kind": "agy"},
     "grok":       {"cmd": ["grok-ask", "-j"], "kind": "grok"},
-    "agy-gemini": {"cmd": ["gemini-ask", "-j", "-m", "gemini-3.8-flash-high"], "kind": "agy"},
+    "agy-gemini": {"cmd": ["gemini-ask", "-j", "-m", "gemini-4-hydrogen-medium"], "kind": "agy"},
 }
-DAILY_CAP = {"agy-claude": 150, "grok": 80, "agy-gemini": 20}
+DAILY_CAP = {"agy-claude": 150, "grok": 80, "agy-gemini": 200}
 
 _QUOTA_RE = re.compile(r"\b(402|429)\b|quota|exhausted|rate.?limit|usage balance|resets in", re.I)
 _run_calls = 0

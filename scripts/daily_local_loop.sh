@@ -37,13 +37,15 @@ LOCK="$STATE/daily-loop.lock"
 PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH
 unset AEP_ALLOW_CLAUDE_QUOTA   # ⛔ 자동 경로에서 Claude Code 쿼터는 절대 안 쓴다 — ingest/llm_policy.py 의 이중 opt-in 관문
 export AEP_LLM_BACKEND=cloud   # free subscription seats only (ingest/cloud_llm.py); ollama is retired
+# Roy 2026-12-01: run on the Google AI Pro free credits only (gemini-ask seats); grok is left out.
+export AEP_LLM_SEATS="${AEP_LLM_SEATS:-agy-gemini,agy-claude}"
 RESEG_NEWEST="${RESEG_NEWEST:-60}"   # 쇼별 최신 N편을 훑는다 — 신규 + 최근 재STT 회차가 여기 들어온다
 RESEG_LIMIT="${RESEG_LIMIT:-4}"      # episodes re-split per day (~9 calls each at the cloud chunk size)
 VOCAB_LIMIT="${VOCAB_LIMIT:-6}"
 KO_PER_SHOW="${KO_PER_SHOW:-50}"
 KO_SHARDS="${KO_SHARDS:-2}"
 # Per-process call caps (AEP_LLM_RUN_CAP). Worst case a day = 50 + 10 + 4x30 + 40 = 220 calls, under the
-# seat caps (cloud_llm.DAILY_CAP: 150 + 80 + 20 = 250). The old ollama loop made ~11,000 calls a day.
+# seat caps (Gemini seats: agy-gemini 200 + agy-claude 150). The old ollama loop made ~11,000 calls a day.
 RESEG_CALLS="${RESEG_CALLS:-50}"
 VOCAB_CALLS="${VOCAB_CALLS:-10}"
 KO_CALLS="${KO_CALLS:-30}"           # per process: 2 phases (A, B) x 2 shards = 4 processes
