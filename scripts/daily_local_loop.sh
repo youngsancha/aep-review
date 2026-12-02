@@ -89,17 +89,32 @@ run_step() {  # run_step <이름> <명령...>
 say "=== 일일 루프 시작 (reseg newest=$RESEG_NEWEST limit=$RESEG_LIMIT · vocab limit=$VOCAB_LIMIT · ko per-show=$KO_PER_SHOW) ==="
 run_step "⓪ storage guard" "$PY" -m scripts.storage_guard
 # Preflight: at least one worker CLI must be on PATH, or every LLM step would fail the same way.
+# Seat preflight (2026-12-01): one tiny call per seat; a rotten model id is healed here, and when no
+# seat answers the LLM steps are skipped and Roy is told (below) instead of failing quietly all day.
+LLM_OK=0
 if command -v gemini-ask >/dev/null 2>&1 || command -v grok-ask >/dev/null 2>&1; then
+  "$PY" -m ingest.cloud_llm --preflight >>"$LOG" 2>&1 && LLM_OK=1
+fi
+if [ "$LLM_OK" -eq 1 ]; then
   AEP_LLM_RUN_CAP="$RESEG_CALLS" run_step "① 문장 경계" "$PY" -m scripts.resegment_llm --newest "$RESEG_NEWEST" --limit "$RESEG_LIMIT"
   AEP_LLM_RUN_CAP="$VOCAB_CALLS" run_step "② vocab"    "$PY" -m ingest.extract_vocab --limit "$VOCAB_LIMIT"
   AEP_LLM_RUN_CAP="$KO_CALLS"    run_step "③ 한국어 번역" bash "$ROOT/scripts/ko_quality_pass.sh" "$KO_PER_SHOW" "$KO_SHARDS"
   # ④ every episode: retry the sentences still missing (see the script)
   AEP_LLM_RUN_CAP="$RETRY_CALLS" run_step "④ 남은 문장 재시도" bash "$ROOT/scripts/ko_retry_residual.sh"
 else
-  say "no worker CLI (gemini-ask / grok-ask) on PATH — ①②③④ 건너뜀"
-  FAILED="$FAILED [llm-cli]"
+  say "no free LLM seat answered the preflight (or no worker CLI) — ①②③④ 건너뜀"
+  FAILED="$FAILED [llm-seats]"
 fi
 "$PY" -m ingest.cloud_llm >>"$LOG" 2>&1 || true      # today's spend per seat, for the log
+# Seat alerts: a model id that vanished, a seat that closed for a non-quota reason, a day with zero
+# answers. These go to Roy directly (Kakao) as well as the dashboard, so a broken seat is never silent.
+ALERTS="$("$PY" -m ingest.cloud_llm --alerts 2>>"$LOG" || true)"
+if [ -n "$ALERTS" ]; then
+  say "LLM seat alerts: $ALERTS"
+  notify "aep-daily-loop: LLM seat alert" "$ALERTS"
+  command -v roy-kakao >/dev/null 2>&1 && printf 'aep 번역 루프 LLM 좌석 알림\n%s\n' "$ALERTS" \
+    | roy-kakao send --title "aep 번역 루프" --stdin >>"$LOG" 2>&1 || true
+fi
 if [ -n "$FAILED" ]; then
   notify "aep-daily-loop: step failed$FAILED" "Log: ~/Library/Logs/aep-daily-loop.log. If [llm-cli]: gemini-ask / grok-ask are missing from ~/.local/bin. A step that only hit its free LLM budget exits 75 and is not listed here. Seat spend: .venv/bin/python -m ingest.cloud_llm"
 fi

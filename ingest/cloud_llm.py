@@ -53,10 +53,24 @@ class _SeatQuota(RuntimeError):
 # 2026-12-01: gemini-3.8-flash-high was dropped from agy; gemini-4-hydrogen-medium answers in ~8 s.
 # The daily loop pins AEP_LLM_SEATS to the Gemini seat first (Roy: Google AI Pro free credits only).
 SEATS: dict[str, dict] = {
-    "agy-claude": {"cmd": ["gemini-ask", "-j", "-m", "claude-sonnet-5-5-high"], "kind": "agy"},
-    "grok":       {"cmd": ["grok-ask", "-j"], "kind": "grok"},
-    "agy-gemini": {"cmd": ["gemini-ask", "-j", "-m", "gemini-4-hydrogen-medium"], "kind": "agy"},
+    "agy-claude": {"cmd": ["gemini-ask", "-j", "-m", "claude-sonnet-5-5-high"], "kind": "agy",
+                   "family": [r"^claude-sonnet-[\d-]+-high$", r"^claude-sonnet-[\d-]+-medium$"]},
+    "grok":       {"cmd": ["grok-ask", "-j"], "kind": "grok",
+                   "family": [r"^grok-[\d.]+$"]},
+    "agy-gemini": {"cmd": ["gemini-ask", "-j", "-m", "gemini-4-hydrogen-medium"], "kind": "agy",
+                   "family": [r"^gemini-[\d.-]+-hydrogen-medium$", r"^gemini-[\d.-]+-neon-medium$",
+                              r"^gemini-[\d.-]+-flash-high$",
+                              r"^gemini-[\d.-]+-flash-medium$", r"^gemini-[\d.-]+-[a-z]+-medium$"]},
 }
+# Model-id rot (2026-12-01, Roy: "모델 이름때문에 계속 숨은상태에서 멈추고 번역이 안되는데 원천적으로 막아줘"):
+# gemini-3.8-flash-high vanished from agy and every call failed while the loop looked healthy. So a seat
+# names a FAMILY: when a CLI says the model id is unknown, the seat lists the live models (`agy models`,
+# `grok models`), picks the newest id of its family, remembers it in llm-models.json (not reset daily)
+# and retries. If nothing in the family is left, the seat closes for the day and an ALERT is recorded;
+# the daily loop sends every alert to Roy (python -m ingest.cloud_llm --alerts). Nothing fails silently.
+_MODEL_RE = re.compile(r"unknown model|not recognized as a known model|invalid model|couldn'?t set model"
+                       r"|model[^\n]{0,40}not (found|supported)", re.I)
+_DEAD_DAYS = 7          # a dead id is retried after a week, in case the CLI only hid it for a while
 DAILY_CAP = {"agy-claude": 150, "grok": 80, "agy-gemini": 200}
 
 _QUOTA_RE = re.compile(r"\b(402|429)\b|quota|exhausted|rate.?limit|usage balance|resets in", re.I)
@@ -69,6 +83,115 @@ def _state_file() -> Path:
     p = Path(base)
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _models_file() -> Path:
+    return _state_file().with_name("llm-models.json")
+
+
+def _model_overrides() -> dict:
+    try:
+        return json.loads(_models_file().read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+@contextmanager
+def _locked_models():
+    """Read-modify-write llm-models.json under its own lock (translation shards run concurrently)."""
+    p = _models_file()
+    with open(p.with_suffix(".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        d = _model_overrides()
+        yield d
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(d, indent=1))
+        tmp.replace(p)
+
+
+def seat_cmd(seat: str) -> list[str]:
+    """The seat's command with its current model id (a remembered replacement wins over the default)."""
+    cmd = list(SEATS[seat]["cmd"])
+    m = _model_overrides().get(seat)
+    if m:
+        if "-m" in cmd:
+            cmd[cmd.index("-m") + 1] = m
+        else:
+            cmd += ["-m", m]
+    return cmd
+
+
+def current_model(seat: str) -> str | None:
+    cmd = seat_cmd(seat)
+    return cmd[cmd.index("-m") + 1] if "-m" in cmd else None
+
+
+def list_models(kind: str) -> list[str]:
+    """Live model ids from the CLI; [] when it cannot be read."""
+    try:
+        if kind == "agy":
+            out = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=60).stdout
+            return [ln.split("\t")[0].strip() for ln in out.splitlines() if "\t" in ln]
+        out = subprocess.run(["grok", "models"], capture_output=True, text=True, timeout=60).stdout
+        return [m.group(1) for m in re.finditer(r"^\s*[*-]\s+(\S+)", out, re.M)]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _version_key(model: str) -> list[int]:
+    return [int(x) for x in re.findall(r"\d+", model)]
+
+
+def pick_model(seat: str, available: list[str], exclude: set[str]) -> str | None:
+    """Newest live id of the seat's family, by family preference order; None when none is left."""
+    for pat in SEATS[seat]["family"]:
+        hits = [m for m in available if re.match(pat, m) and m not in exclude]
+        if hits:
+            return max(hits, key=_version_key)
+    return None
+
+
+def _alert(msg: str) -> None:
+    """Something a person must see (not a quota day). The daily loop forwards these to Roy."""
+    msg = msg[:300]
+    with _locked_state() as st:
+        st.setdefault("alerts", [])
+        if msg not in st["alerts"]:
+            st["alerts"].append(msg)
+    log.error("ALERT %s", msg)
+
+
+def _failed_model(cmd: list[str], blob: str) -> str:
+    """The id the failing call really used (not what the file says now: another shard may have healed)."""
+    if "-m" in cmd:
+        return cmd[cmd.index("-m") + 1]
+    m = re.search(r"model ['\"]([\w.:-]+)['\"]", blob)
+    return m.group(1) if m else "(CLI default)"
+
+
+def _heal_model(seat: str, failed: str, blob: str) -> bool:
+    """The CLI rejected the model id: switch to the newest live id of the family. True = retry."""
+    with _locked_state() as st:                   # no model ran: the seat's daily cap is not spent
+        st["calls"][seat] = max(0, st["calls"].get(seat, 0) - 1)
+    available = list_models(SEATS[seat]["kind"])
+    today = date.today()
+    with _locked_models() as d:
+        if d.get(seat) and d[seat] != failed and d[seat] not in d.get("_dead", {}).get(seat, {}):
+            return True                           # another shard already healed this seat: just retry
+        prev = d.setdefault("_dead", {}).get(seat)
+        prev = prev if isinstance(prev, dict) else {}
+        dead = {k: v for k, v in prev.items() if (today - date.fromisoformat(v)).days < _DEAD_DAYS}
+        dead[failed] = today.isoformat()
+        d["_dead"][seat] = dead
+        new = pick_model(seat, available, set(dead))
+        if new:
+            d[seat] = new
+    if new:
+        _alert(f"{seat}: model {failed} is gone; switched to {new} automatically")
+        return True
+    _close(seat, f"MODEL: {failed} unknown and no live model of its family ({len(available)} listed)")
+    _alert(f"{seat}: model {failed} unknown and no replacement found; seat closed. {blob.strip()[:150]}")
+    return False
 
 
 @contextmanager
@@ -161,6 +284,24 @@ def _response_text(seat: str, stdout: str) -> str:
     return stdout
 
 
+def _model_error(seat: str, proc) -> str:
+    """The error text when the CLI refused the model id, else "". A successful answer is never read
+    for these words: only a failed exit, or an agy envelope whose status is not SUCCESS."""
+    if SEATS[seat]["kind"] == "agy" and proc.returncode == 0:
+        try:
+            env = json.loads(proc.stdout or "")
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(env, dict) or str(env.get("status", "SUCCESS")).upper() == "SUCCESS":
+            return ""
+        text = f"{env.get('error') or ''} {env.get('response') or ''}"
+    elif proc.returncode != 0:
+        text = (proc.stderr or "") + "\n" + (proc.stdout or "")[:4000]
+    else:
+        return ""
+    return text if _MODEL_RE.search(text) else ""
+
+
 def call_text(prompt: str, *, timeout_sec: int = 300, schema: dict | None = None) -> str:
     """Prompt → raw text (the caller parses JSON). Falls through seats on quota errors only.
 
@@ -172,7 +313,7 @@ def call_text(prompt: str, *, timeout_sec: int = 300, schema: dict | None = None
     global _run_calls
     while True:
         seat = _reserve()
-        cmd = SEATS[seat]["cmd"] + ["-T", str(timeout_sec),
+        cmd = seat_cmd(seat) + ["-T", str(timeout_sec),
                                     "Follow the instructions in the text above exactly."]
         t0 = time.time()
         log.info("calling %s prompt_chars=%d", seat, len(prompt))
@@ -188,10 +329,15 @@ def call_text(prompt: str, *, timeout_sec: int = 300, schema: dict | None = None
         # Only a FAILED call is read for quota words: a good translation may well contain "exhausted".
         # Measured 11-26: grok-ask exits 2 with "402 ... usage balance exhausted" on stderr.
         blob = (proc.stderr or "") + "\n" + (proc.stdout or "")[:2000]
-        if proc.returncode != 0 and _QUOTA_RE.search(blob):
+        if proc.returncode != 0 and _QUOTA_RE.search(blob) and not _MODEL_RE.search(blob):
             _run_calls -= 1
             _close(seat, next((ln for ln in blob.splitlines() if _QUOTA_RE.search(ln)), "quota"))
             continue                              # next seat; this call did not produce work
+        err = _model_error(seat, proc)
+        if err:
+            _run_calls -= 1                       # no model ran: give the run budget back
+            _heal_model(seat, _failed_model(cmd, err), err)
+            continue                              # same seat with the new id, or the next seat
         if proc.returncode != 0:
             raise RuntimeError(f"{seat} rc={proc.returncode}: {(proc.stderr or proc.stdout)[:300]}")
         try:
@@ -202,6 +348,8 @@ def call_text(prompt: str, *, timeout_sec: int = 300, schema: dict | None = None
             continue
         if not text.strip():
             raise RuntimeError(f"{seat} returned an empty response")
+        with _locked_state() as st:
+            st.setdefault("ok", {})[seat] = st.get("ok", {}).get(seat, 0) + 1
         log.info("%s answered in %.1fs", seat, time.time() - t0)
         return text
 
@@ -216,6 +364,49 @@ def status() -> dict:
                 "caps": {s: daily_cap(s) for s in SEATS}}
 
 
+def preflight() -> list[str]:
+    """One tiny call per seat in order: heals rotten model ids before the real work, and returns the
+    seats that answered. Spends at most one call per seat."""
+    ok = []
+    os.environ.pop("AEP_LLM_RUN_CAP", None)       # a step's run cap must not hide a seat from the check
+    for seat in seat_order():
+        with _locked_state() as st:
+            if st["closed"].get(seat):
+                continue
+        try:
+            os.environ["AEP_LLM_SEATS"], saved = seat, os.environ.get("AEP_LLM_SEATS", "")
+            if call_text("Reply with exactly: OK", timeout_sec=120).strip():
+                ok.append(seat)
+        except Exception as e:                     # noqa: BLE001 - recorded, never fatal
+            if not isinstance(e, LLMBudgetExhausted):
+                _alert(f"{seat}: preflight failed: {str(e)[:200]}")
+        finally:
+            os.environ["AEP_LLM_SEATS"] = saved
+    if not ok:
+        _alert("no free LLM seat answered the preflight; translation is not running today")
+    return ok
+
+
+def alerts() -> list[str]:
+    """Alerts recorded today, plus a zero-answer day when calls were attempted."""
+    with _locked_state() as st:
+        out = list(st.get("alerts", []))
+        if sum(st["calls"].values()) and not sum(st.get("ok", {}).values()):
+            out.append(f"{sum(st['calls'].values())} LLM calls today and none answered "
+                       f"(closed: {st['closed'] or 'none'})")
+    return out
+
+
 if __name__ == "__main__":  # python -m ingest.cloud_llm  → today's spend per seat
+    import sys
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if "--preflight" in sys.argv:
+        good = preflight()
+        print("preflight ok:", ", ".join(good) or "NONE")
+        sys.exit(0 if good else 3)
+    if "--alerts" in sys.argv:
+        print("\n".join(alerts()))
+        sys.exit(0)
     print(describe())
-    print(json.dumps(status(), indent=1, ensure_ascii=False))
+    print(json.dumps(status() | {"models": {s: current_model(s) for s in SEATS}}, indent=1,
+                     ensure_ascii=False))
